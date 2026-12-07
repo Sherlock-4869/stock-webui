@@ -141,7 +141,7 @@ const GLOBAL_SINA_INDEXES = [
   ['b_KOSPI', 'KOSPI'], ['b_NKY', 'N225'],
   ['b_DAX', 'GDAXI'], ['b_UKX', 'FTSE'],
 ];
-const GLOBAL_MARKET_CACHE_MS = 10 * 1000;
+const GLOBAL_MARKET_CACHE_MS = 3 * 1000;
 const globalMarketCache = new Map();
 let globalMarketSnapshot = null;
 let globalMarketRefreshPromise = null;
