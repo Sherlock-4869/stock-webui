@@ -135,6 +135,7 @@ const GLOBAL_TENCENT_INDEXES = [
   ['sh000688', '000688'], ['bj899050', '899050'],
   ['r_hkHSI', 'HSI'], ['r_hkHSTECH', 'HSTECH'],
   ['usDJI', 'DJIA'], ['usIXIC', 'IXIC'], ['usINX', 'SPX'],
+  ['gzKS11', 'KOSPI'], ['gzN225', 'N225'],
 ];
 const GLOBAL_SINA_INDEXES = [
   ['b_KOSPI', 'KOSPI'], ['b_NKY', 'N225'],
@@ -2687,6 +2688,14 @@ function parseTencentIndexes(buffer) {
     const match = text.match(new RegExp(`v_${symbol}="([^"]*)"`));
     if (!match) return null;
     const fields = match[1].split('~');
+    if (symbol.startsWith('gz')) {
+      const [price, change, pct] = fields.slice(3, 6).map(indexQuoteNumber);
+      if (!(price > 0) || change == null || pct == null || !fields[2]) return null;
+      return {
+        code, price, prevClose:price - change, open:null, change, pct,
+        high:null, low:null, updated:fields[2] || '',
+      };
+    }
     return {
       code,
       price: Number(fields[3]), prevClose: Number(fields[4]), open: Number(fields[5]),
@@ -2696,20 +2705,23 @@ function parseTencentIndexes(buffer) {
   }).filter(Boolean);
 }
 
+function indexQuoteNumber(value) {
+  return value?.trim() && Number.isFinite(Number(value)) ? Number(value) : null;
+}
+
 function parseSinaIndexes(buffer) {
   const text = gbkDecode(buffer);
   return GLOBAL_SINA_INDEXES.map(([symbol, code]) => {
     const match = text.match(new RegExp(`hq_str_${symbol}="([^"]*)"`));
     if (!match || !match[1]) return null;
     const fields = match[1].split(',');
-    const [, priceRaw, changeRaw, pctRaw] = fields;
-    const price = Number(priceRaw), change = Number(changeRaw);
-    const optionalNumber = value => value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
-    const prevClose = optionalNumber(fields[9]);
+    const [price, change, pct] = fields.slice(1, 4).map(indexQuoteNumber);
+    if (!(price > 0) || change == null || pct == null) return null;
+    const prevClose = indexQuoteNumber(fields[9]);
     return {
-      code, price, change, pct: Number(pctRaw),
+      code, price, change, pct,
       prevClose: prevClose ?? price - change,
-      open: optionalNumber(fields[8]), high: optionalNumber(fields[10]), low: optionalNumber(fields[11]),
+      open: indexQuoteNumber(fields[8]), high: indexQuoteNumber(fields[10]), low: indexQuoteNumber(fields[11]),
       updated: fields[6] && fields[7] ? `${fields[6]} ${fields[7]}` : '',
     };
   }).filter(Boolean);
@@ -2731,17 +2743,22 @@ async function loadGlobalMarkets() {
         Referer: 'https://finance.sina.com.cn',
       }),
     ]);
-    const freshData = [];
-    if (requests[0].status === 'fulfilled') freshData.push(...parseTencentIndexes(requests[0].value));
-    if (requests[1].status === 'fulfilled') freshData.push(...parseSinaIndexes(requests[1].value));
-    freshData.forEach(item => globalMarketCache.set(item.code, item));
-    const codeOrder = [...GLOBAL_TENCENT_INDEXES, ...GLOBAL_SINA_INDEXES].map(([, code]) => code);
+    const tencentData = requests[0].status === 'fulfilled' ? parseTencentIndexes(requests[0].value) : [];
+    const sinaData = requests[1].status === 'fulfilled' ? parseSinaIndexes(requests[1].value) : [];
+    const freshData = new Map(tencentData.map(item => [item.code, item]));
+    for (const item of sinaData) {
+      const tencent = freshData.get(item.code);
+      // Sina supplies the session range. Use Tencent if Sina missed a session.
+      if (!tencent || item.updated.slice(0, 10) >= tencent.updated.slice(0, 10)) freshData.set(item.code, item);
+    }
+    freshData.forEach((item, code) => globalMarketCache.set(code, item));
+    const codeOrder = [...new Set([...GLOBAL_TENCENT_INDEXES, ...GLOBAL_SINA_INDEXES].map(([, code]) => code))];
     const data = codeOrder.map(code => globalMarketCache.get(code)).filter(Boolean);
     if (!data.length) throw new Error('Global market data unavailable');
     globalMarketSnapshot = {
       data,
       fetchedAt: Date.now(),
-      partial: requests.some(request => request.status === 'rejected') || freshData.length < codeOrder.length,
+      partial: freshData.size < codeOrder.length,
     };
     return globalMarketSnapshot;
   })();
