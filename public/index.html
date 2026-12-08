@@ -1827,7 +1827,7 @@ const ACCOUNT_CONFIG_KEYS = [
   REFRESH_INTERVAL_STORAGE_KEY,
 ];
 const REFRESH_INTERVAL_OPTIONS = [1000,3000,5000,10000,30000,60000];
-const GLOBAL_MARKET_REFRESH_INTERVAL = 3000;
+const GLOBAL_MARKET_REFRESH_INTERVAL = 5000;
 const MARKET_CARDS_PER_ROW = 5;
 const DEFAULT_STOCKS = ['sh600519','sz000001','hk00700','usAAPL'];
 const MARKET_INDEXES = [
@@ -2453,12 +2453,32 @@ async function loadMarketOverview({ force = false } = {}) {
     if (requestId !== marketOverviewRequestId || modalSym !== symbol || currentTab !== 'market') return;
     renderMarketOverview(payload);
     const fetchedAt = Number(payload.fetchedAt) ? new Date(payload.fetchedAt).toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', second:'2-digit' }) : '刚刚';
-    status.textContent = `${payload.partial ? '部分来源可用' : '市场数据已同步'} · ${fetchedAt}`;
+    status.textContent = `${payload.partial ? '部分来源可用' : '核心数据已同步'} · ${fetchedAt}`;
+    loadMarketOverviewCurves({ code, force, requestId, symbol, payload });
   } catch (error) {
     if (requestId !== marketOverviewRequestId || modalSym !== symbol) return;
     console.error('loadMarketOverview error:', error);
     status.textContent = '市场总览暂时不可用';
     content.innerHTML = '<div class="market-detail-empty"><div>暂时无法取得大盘宽度、资金及行业数据<br><button class="refresh-btn" type="button" onclick="loadMarketOverview({ force:true })">重新获取</button></div></div>';
+  }
+}
+
+async function loadMarketOverviewCurves({ code, force, requestId, symbol, payload }) {
+  try {
+    const response = await fetch(`/api/market-overview-curves?code=${encodeURIComponent(code)}${force ? '&refresh=1' : ''}`);
+    const curvesPayload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(curvesPayload.error || 'market overview curves request failed');
+    if (requestId !== marketOverviewRequestId || modalSym !== symbol || currentTab !== 'market') return;
+    const unavailable = [...new Set([...(payload.unavailable || []).filter(item => !['成交额曲线', '主力流入曲线'].includes(item)), ...(curvesPayload.unavailable || [])])];
+    renderMarketOverview({ ...payload, curves:curvesPayload.curves || { turnover:[], mainNet:[] }, unavailable, partial:Boolean(payload.partial || curvesPayload.unavailable?.length) });
+    const status = document.getElementById('market-overview-status');
+    const fetchedAt = Number(curvesPayload.fetchedAt) ? new Date(curvesPayload.fetchedAt).toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', second:'2-digit' }) : '刚刚';
+    status.textContent = `${unavailable.length ? '部分来源可用' : '市场数据已同步'} · ${fetchedAt}`;
+  } catch (error) {
+    if (requestId !== marketOverviewRequestId || modalSym !== symbol || currentTab !== 'market') return;
+    console.error('loadMarketOverviewCurves error:', error);
+    const status = document.getElementById('market-overview-status');
+    status.textContent = '核心数据已同步 · 曲线暂不可用';
   }
 }
 
@@ -10304,6 +10324,8 @@ async function initializeApplication() {
   initializeSidebarNavigation();
   // 先显示目标页面，避免首次打开等待账号初始化时出现空白页；权限校验完成后再统一校正页面。
   switchAppPage(activeAppPage, { historyMode:'none', scroll:false });
+  // 全球市场不依赖账号配置，先行加载，避免被账号初始化和重试拖慢首屏。
+  if (activeAppPage === 'market') fetchMarkets();
   await bootstrapAccount();
   window.Inbox?.refresh();
   loadSiteRecommendations();

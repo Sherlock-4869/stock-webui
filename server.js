@@ -141,7 +141,7 @@ const GLOBAL_SINA_INDEXES = [
   ['b_KOSPI', 'KOSPI'], ['b_NKY', 'N225'],
   ['b_DAX', 'GDAXI'], ['b_UKX', 'FTSE'],
 ];
-const GLOBAL_MARKET_CACHE_MS = 3 * 1000;
+const GLOBAL_MARKET_CACHE_MS = 10 * 1000;
 const globalMarketCache = new Map();
 let globalMarketSnapshot = null;
 let globalMarketRefreshPromise = null;
@@ -165,6 +165,7 @@ const CAPITAL_FLOW_RANKING_CACHE_MS = 30 * 1000;
 const CAPITAL_FLOW_INTRADAY_CACHE_MS = 10 * 1000;
 const CAPITAL_FLOW_HISTORY_CACHE_MS = 15 * 60 * 1000;
 const MARKET_OVERVIEW_CACHE_MS = 15 * 1000;
+const MARKET_OVERVIEW_CURVES_CACHE_MS = 30 * 1000;
 const LIMIT_POOL_CACHE_MS = 30 * 1000;
 const MARKET_RECAP_CACHE_MS = 60 * 1000;
 const SMART_MONEY_LHB_CACHE_MS = 5 * 60 * 1000;
@@ -207,6 +208,7 @@ const capitalFlowRankingCache = new Map();
 const capitalFlowIntradayCache = new Map();
 const capitalFlowHistoryCache = new Map();
 const marketOverviewCache = new Map();
+const marketOverviewCurvesCache = new Map();
 const marketBreadthCache = new Map();
 const limitPoolCache = new Map();
 const marketRecapCache = new Map();
@@ -2359,23 +2361,22 @@ async function loadMainlandMarketBreadth(force = false) {
   );
 }
 
-async function fetchMainlandMarketOverview(code, force = false, aggregate = true) {
+async function fetchMainlandMarketOverview(code, force = false, aggregate = true, includeCurves = true) {
   // 上证“大盘全景”统一覆盖沪市、深市、创业板、科创板和北交所 A 股。
   if (code === '000001' && aggregate) {
     // 上海综合指数覆盖沪市；深证综指覆盖深市主板和创业板。
     // 不要使用深证成指（399001）：它只有成分股，f113/f114 会漏掉大部分深市股票。
-    const [parts, pools, marketBreadth, curvesResult] = await Promise.all([
-      Promise.all(MAINLAND_MARKET_BREADTH_CODES.map(item => fetchMainlandMarketOverview(item, force, false))),
+    const [parts, pools, marketBreadth] = await Promise.all([
+      Promise.all(MAINLAND_MARKET_BREADTH_CODES.map(item => fetchMainlandMarketOverview(item, force, false, false))),
       loadLimitPools(force).catch(() => null),
       loadMainlandMarketBreadth(force).catch(error => {
         console.error(`Mainland market breadth error (${error.message})`);
         return null;
       }),
-      loadMarketOverviewCurves(force).catch(error => {
-        console.error(`Mainland market curves error (${error.message})`);
-        return { curves:{ turnover:[], mainNet:[] }, unavailable:['成交额曲线','主力流入曲线'] };
-      }),
     ]);
+    const curvesResult = includeCurves
+      ? await loadMarketOverviewCurves(force)
+      : { curves:{ turnover:[], mainNet:[] }, unavailable:[] };
     const sum = (path) => parts.reduce((total, item) => total + (Number(path(item)) || 0), 0);
     const flows = parts[0].funds?.markets || [];
     const combined = parts[0].funds?.combined || {};
@@ -2434,10 +2435,12 @@ async function fetchMainlandMarketOverview(code, force = false, aggregate = true
   const boardRows = boardResult.status === 'fulfilled' ? boardResult.value.data : [];
   const comparableBoards = boardRows.filter(item => Number.isFinite(item.pct));
   const flowBoards = boardRows.filter(item => Number.isFinite(item.mainNetInflow));
-  const curvesResult = await loadMarketOverviewCurves(force, [definition.secid], [definition.secid]).catch(error => {
-    console.error(`Market curves error (${code}):`, error.message);
-    return { curves:{ turnover:[], mainNet:[] }, unavailable:['成交额曲线','主力流入曲线'] };
-  });
+  const curvesResult = includeCurves
+    ? await loadMarketOverviewCurves(force, [definition.secid], [definition.secid]).catch(error => {
+      console.error(`Market curves error (${code}):`, error.message);
+      return { curves:{ turnover:[], mainNet:[] }, unavailable:['成交额曲线','主力流入曲线'] };
+    })
+    : { curves:{ turnover:[], mainNet:[] }, unavailable:[] };
   return {
     code, name:String(raw.f58 || definition.name),
     breadth:{
@@ -2476,13 +2479,33 @@ async function proxyMainlandMarketOverview(urlObj, res) {
   }
   try {
     const payload = await loadCachedFundValue(marketOverviewCache, code, MARKET_OVERVIEW_CACHE_MS,
-      () => fetchMainlandMarketOverview(code, urlObj.searchParams.get('refresh') === '1'),
+      () => fetchMainlandMarketOverview(code, urlObj.searchParams.get('refresh') === '1', true, false),
       urlObj.searchParams.get('refresh') === '1');
     while (marketOverviewCache.size > 10) marketOverviewCache.delete(marketOverviewCache.keys().next().value);
     sendJson(res, 200, payload);
   } catch (error) {
     console.error(`Mainland market overview error (${code}):`, error.message);
     sendJson(res, 502, { error:'大盘总览暂时不可用' });
+  }
+}
+
+async function proxyMarketOverviewCurves(urlObj, res) {
+  const code = String(urlObj.searchParams.get('code') || '');
+  if (!MAINLAND_MARKET_INDEXES[code]) {
+    sendJson(res, 400, { error:'仅支持沪深主要指数的市场总览' }); return;
+  }
+  const force = urlObj.searchParams.get('refresh') === '1';
+  try {
+    const payload = await loadCachedFundValue(marketOverviewCurvesCache, code, MARKET_OVERVIEW_CURVES_CACHE_MS,
+      async () => {
+        if (code === '000001') return loadMarketOverviewCurves(force);
+        const definition = MAINLAND_MARKET_INDEXES[code];
+        return loadMarketOverviewCurves(force, [definition.secid], [definition.secid]);
+      }, force);
+    sendJson(res, 200, { ...payload, fetchedAt:Date.now() });
+  } catch (error) {
+    console.error(`Market overview curves error (${code}):`, error.message);
+    sendJson(res, 502, { curves:{ turnover:[], mainNet:[] }, unavailable:['成交额曲线','主力流入曲线'], error:'市场曲线暂时不可用' });
   }
 }
 
@@ -3324,6 +3347,7 @@ function clearSystemCaches(target = 'all') {
       capitalFlowIntradayCache.clear();
       capitalFlowHistoryCache.clear();
       marketOverviewCache.clear();
+      marketOverviewCurvesCache.clear();
       marketBreadthCache.clear();
       realtimeFundFlowCache.clear();
       realtimeValuationCache.clear();
@@ -3560,6 +3584,12 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/market-overview') {
     if (!allowCapitalFlowRequest(req, res)) return;
     await proxyMainlandMarketOverview(urlObj, res);
+    return;
+  }
+
+  if (pathname === '/api/market-overview-curves') {
+    if (!allowCapitalFlowRequest(req, res)) return;
+    await proxyMarketOverviewCurves(urlObj, res);
     return;
   }
 
