@@ -7574,7 +7574,8 @@ function renderPreciousMetalQuotes() {
   [['international', 'pm-international', '国际贵金属暂无行情', 6], ['domestic', 'pm-domestic', '国内贵金属暂无行情', 5]].forEach(([market, id, emptyText, expected]) => {
     const rows = quotes.filter(quote => quote.market === market);
     document.getElementById(id).innerHTML = rows.length ? rows.map(preciousMetalQuoteMarkup).join('') : `<div class="capital-detail-empty"><span>${emptyText}</span></div>`;
-    document.getElementById(`${id}-status`).textContent = `${rows.length}/${expected} 品种${preciousMetalPayload?.stale ? ' · 缓存数据' : ''}`;
+    const source = preciousMetalPayload?.sources?.quotes || preciousMetalPayload?.source || '';
+    document.getElementById(`${id}-status`).textContent = `${rows.length}/${expected} 品种${preciousMetalPayload?.stale ? ' · 缓存数据' : ''}${source ? ` · ${source}` : ''}`;
   });
 }
 

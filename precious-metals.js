@@ -124,6 +124,16 @@ function parsePreciousMetalQuotes(text) {
   return { quotes, macro };
 }
 
+function parseTencentPreciousMetalQuotes(text) {
+  const rows = [];
+  const pattern = /(?:var\s+)?v_(hf_[A-Za-z0-9_]+)="([^"]*)"/g;
+  let match;
+  while ((match = pattern.exec(String(text || '')))) {
+    rows.push(`var hq_str_${match[1]}="${match[2]}";`);
+  }
+  return parsePreciousMetalQuotes(rows.join('\n'));
+}
+
 function spread(value, reference) {
   if (value == null || reference == null || !reference) return { value:null, pct:null };
   return { value:value - reference, pct:(value - reference) / reference * 100 };
@@ -228,6 +238,7 @@ module.exports = {
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
+  parseTencentPreciousMetalQuotes,
   parseSinaJsonp,
   preciousMetalHistoryRequest,
 };

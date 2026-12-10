@@ -9,6 +9,7 @@ const {
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
+  parseTencentPreciousMetalQuotes,
   preciousMetalHistoryRequest,
 } = require('../precious-metals');
 
@@ -53,6 +54,14 @@ test('parses international, SHFE and SGE precious metal quote layouts', () => {
   assert.equal(usd.prevClose, 6.6663);
   assert.equal(dxy.price, 103.704);
   assert.equal(dxy.prevClose, 103.5625);
+});
+
+test('parses Tencent international precious-metal fallback quotes', () => {
+  const { quotes, macro } = parseTencentPreciousMetalQuotes('v_hf_XAU="3760.21,-1.89,3760.21,3760.56,3842.70,3754.28,10:20:00,3832.58,3834.67,0,0,0,2026-12-10,伦敦金";');
+  assert.equal(quotes[0].id, 'XAU');
+  assert.equal(quotes[0].price, 3760.21);
+  assert.equal(quotes[0].prevClose, 3832.58);
+  assert.deepEqual(macro, []);
 });
 
 test('derives gold/silver ratios and domestic premiums from live quotes', () => {

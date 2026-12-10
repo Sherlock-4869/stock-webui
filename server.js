@@ -49,6 +49,7 @@ const {
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
+  parseTencentPreciousMetalQuotes,
   PRECIOUS_METAL_INSTRUMENTS,
   PRECIOUS_METAL_MACRO,
   preciousMetalHistoryRequest,
@@ -2632,11 +2633,28 @@ async function loadDerivativesNews(force = false) {
 async function loadPreciousMetalQuotes(force = false) {
   return loadCachedFundValue(preciousMetalQuoteCache, 'overview', PRECIOUS_METAL_QUOTE_CACHE_MS, async () => {
     const symbols = [...PRECIOUS_METAL_INSTRUMENTS, ...PRECIOUS_METAL_MACRO].map(item => item.symbol).join(',');
-    const { quotes, macro } = parsePreciousMetalQuotes(await requestSinaText(`https://hq.sinajs.cn/list=${symbols}`));
+    let parsed;
+    let source = '新浪财经';
+    try {
+      parsed = parsePreciousMetalQuotes(await requestSinaText(`https://hq.sinajs.cn/list=${symbols}`));
+      if (!parsed.quotes.length) throw new Error('Sina precious metal payload is empty');
+    } catch (error) {
+      console.error('Sina precious metal quote error, using Tencent fallback:', error.message);
+      const fallbackBuffer = await requestBuffer(
+        `https://qt.gtimg.cn/q=${PRECIOUS_METAL_INSTRUMENTS.filter(item => item.kind === 'global').map(item => item.symbol).join(',')}`,
+        UPSTREAM_HEADERS,
+        { timeoutMs:8000 },
+      );
+      parsed = parseTencentPreciousMetalQuotes(gbkDecode(fallbackBuffer));
+      source = '腾讯财经（国际品种兜底）';
+    }
+    const quotes = parsed.quotes;
+    const macro = parsed.macro;
     if (!quotes.length) throw new Error('Precious metal quotes are unavailable');
     return {
       quotes, macro, analytics:computePreciousMetalAnalytics(quotes, macro),
       fetchedAt:Date.now(), partial:quotes.length < PRECIOUS_METAL_INSTRUMENTS.length || macro.length < PRECIOUS_METAL_MACRO.length,
+      source,
     };
   }, force);
 }
@@ -2644,7 +2662,7 @@ async function loadPreciousMetalQuotes(force = false) {
 async function proxyPreciousMetals(urlObj, res) {
   try {
     const payload = await loadPreciousMetalQuotes(urlObj.searchParams.get('refresh') === '1');
-    sendJson(res, 200, { ...payload, sources:{ quotes:'新浪财经公开行情' } });
+    sendJson(res, 200, { ...payload, sources:{ quotes:payload.source || '新浪财经公开行情' } });
   } catch (error) {
     console.error('Precious metals error:', error.message);
     sendJson(res, 502, { quotes:[], macro:[], error:'贵金属行情暂时不可用' });
