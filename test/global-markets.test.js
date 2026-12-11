@@ -61,3 +61,86 @@ test('global markets use Sina when Tencent omits a valid price', async () => {
   assert.equal(kospi.code, 'KOSPI');
   assert.equal(kospi.price, 5241.92);
 });
+
+test('global markets do not block on a slow Sina response and merge late Sina data in background', async () => {
+  const sinaEurope = 'var hq_str_b_DAX="DAX,20410.50,120.30,0.59,,,2026-12-07,16:10:00,20300.00,20290.20,20450.00,20280.00,0";';
+  let releaseSina;
+  const sinaBarrier = new Promise(resolve => { releaseSina = resolve; });
+  const context = vm.createContext({
+    gbkDecode,
+    UPSTREAM_HEADERS: {},
+    setTimeout,
+    clearTimeout,
+    requestBuffer: async url => {
+      if (url.startsWith('https://qt.gtimg.cn/')) return Buffer.from(tencentQuotes);
+      await sinaBarrier;
+      return Buffer.from(sinaEurope);
+    },
+  });
+  vm.runInContext(`${marketConfig}\n${marketLoader}`, context);
+  vm.runInContext('globalThis.__fastTestGrace = () => loadGlobalMarkets()', context);
+
+  const startedAt = Date.now();
+  const initial = await context.__fastTestGrace();
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 2000, `expected fast return without waiting 8s, got ${elapsedMs}ms`);
+  assert.equal(initial.data.some(item => item.code === 'KOSPI'), true);
+  assert.equal(initial.data.some(item => item.code === 'GDAXI'), false);
+
+  releaseSina();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  const cached = await context.__fastTestGrace();
+  assert.equal(cached.data.some(item => item.code === 'GDAXI'), true);
+});
+
+test('global markets serve stale snapshot immediately during background revalidation and on transient failure', async () => {
+  let now = 100_000;
+  let tencentPrice = '5240.77';
+  let shouldFail = false;
+  let upstreamCalls = 0;
+  let releaseRefresh = null;
+
+  const MockDate = class extends Date {
+    static now() { return now; }
+  };
+  const context = vm.createContext({
+    gbkDecode,
+    UPSTREAM_HEADERS: {},
+    __MockDate: MockDate,
+    requestBuffer: async url => {
+      if (!url.startsWith('https://qt.gtimg.cn/')) throw new Error('Sina offline');
+      upstreamCalls += 1;
+      if (releaseRefresh) await releaseRefresh;
+      if (shouldFail) throw new Error('Upstream timeout');
+      return Buffer.from(tencentQuotes.replace('5240.77', tencentPrice));
+    },
+  });
+  vm.runInContext(`Date = __MockDate;\n${marketConfig}\n${marketLoader}`, context);
+  const load = () => vm.runInContext('loadGlobalMarkets()', context);
+
+  const first = await load();
+  assert.equal(first.data[0].price, 5240.77);
+  assert.equal(upstreamCalls, 1);
+
+  // Advance past fresh TTL (5s) but within SWR window (2m): returns stale immediately while refreshing
+  now += 8_000;
+  tencentPrice = '5299.00';
+  let unblock;
+  releaseRefresh = new Promise(resolve => { unblock = resolve; });
+  const staleImmediate = await load();
+  assert.equal(staleImmediate.data[0].price, 5240.77);
+  assert.equal(upstreamCalls, 2);
+
+  unblock();
+  releaseRefresh = null;
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const refreshed = await load();
+  assert.equal(refreshed.data[0].price, 5299.00);
+
+  // Past SWR window (2m+), if both upstreams fail, fallback to last snapshot instead of throwing
+  now += 5 * 60 * 1000;
+  shouldFail = true;
+  const fallback = await load();
+  assert.equal(fallback.stale, true);
+  assert.equal(fallback.data[0].price, 5299.00);
+});

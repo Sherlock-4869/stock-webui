@@ -7,7 +7,7 @@
 <meta name="application-name" content="深度学习">
 <meta name="theme-color" content="#08090d">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<script>try{const t=localStorage.getItem('stock_theme_v1')||'dark';const r=t==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t;document.documentElement.dataset.theme=['light','paper'].includes(r)?'light':'dark';document.documentElement.dataset.themeSkin=r}catch(_){}</script>
+<script>try{const t=localStorage.getItem('stock_theme_v1')||'dark';const r=t==='system'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):t;document.documentElement.dataset.theme=['light','paper'].includes(r)?'light':'dark';document.documentElement.dataset.themeSkin=r;const p=new URLSearchParams(location.search).get('page');if((!p||p==='market')&&typeof fetch==='function')window.__initialMarketsPromise=fetch('/api/markets').then(res=>res.ok?res.json():null).catch(()=>null)}catch(_){}</script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#08090d;color:#f2f4f7;min-height:100vh;-webkit-text-size-adjust:100%}
@@ -1817,6 +1817,7 @@ const OPTIONAL_METRICS_STORAGE_KEY = 'stock_optional_metrics_v1';
 const COLOR_STORAGE_KEY = 'stock_list_colors_v1';
 const MARKET_ORDER_STORAGE_KEY = 'global_market_order_v1';
 const MARKET_ROWS_STORAGE_KEY = 'global_market_rows_v1';
+const MARKET_SNAPSHOT_STORAGE_KEY = 'global_market_snapshot_v1';
 const REFRESH_INTERVAL_STORAGE_KEY = 'stock_refresh_interval_v1';
 const DESKTOP_DOWNLOAD_URL = 'https://github.com/Sherlock-4869/stock-desktop/releases/latest';
 const ACCOUNT_GUEST_BACKUP_KEY = 'stock_guest_config_backup_v1';
@@ -1933,6 +1934,9 @@ const fundQuoteAttemptAt = new Map();
 let lastExtendedMetricData = {};
 let lastMarketRows = [];
 let lastMarketPartial = false;
+let lastMarketCached = false;
+let lastMarketSnapshotTime = 0;
+let lastMarketFetchedAt = 0;
 let marketsExpanded = false;
 let marketSortDrag = null;
 let selectedMetrics = new Set();
@@ -2269,10 +2273,12 @@ function marketNumber(value, digits=2) {
   return number.toLocaleString('zh-CN', { minimumFractionDigits:digits, maximumFractionDigits:digits });
 }
 
-function renderMarkets(rows, partial=false) {
+function renderMarkets(rows, partial=false, { cached=false, fetchedAt=0 } = {}) {
   const byCode = new Map((Array.isArray(rows) ? rows : []).map(item => [String(item.code), item]));
   lastMarketRows = rows;
   lastMarketPartial = partial;
+  lastMarketCached = Boolean(cached);
+  if (Number(fetchedAt) > 0) lastMarketSnapshotTime = Number(fetchedAt);
   if (marketSortDrag) return;
   const definitions = new Map(MARKET_INDEXES.map(index => [index.code, index]));
   const markets = marketOrder
@@ -2321,9 +2327,13 @@ function renderMarkets(rows, partial=false) {
   const rising = markets.filter(item => Number(item.data.pct) > 0).length;
   const falling = markets.filter(item => Number(item.data.pct) < 0).length;
   const leader = [...markets].sort((a,b) => Number(b.data.pct) - Number(a.data.pct))[0];
-  const timeLabel = new Date().toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit' });
+  const stamp = lastMarketSnapshotTime > 0 ? new Date(lastMarketSnapshotTime) : new Date();
+  const timeLabel = stamp.toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit' });
+  const syncLabel = lastMarketCached
+    ? `本地快照 ${timeLabel} · 同步中`
+    : `${partial ? '部分延迟 · ' : ''}${timeLabel} 同步`;
   document.getElementById('market-summary').innerHTML =
-    `<span class="market-summary-pill"><strong>${rising} 涨 · ${falling} 跌</strong></span><span class="market-summary-leader">领涨 ${escapeHtml(leader.name)} <em class="${cls(leader.data.pct)}">${sign(leader.data.pct)}${marketNumber(leader.data.pct)}%</em></span><span class="market-summary-time">${partial ? '部分延迟 · ' : ''}${timeLabel} 同步</span>`;
+    `<span class="market-summary-pill"><strong>${rising} 涨 · ${falling} 跌</strong></span><span class="market-summary-leader">领涨 ${escapeHtml(leader.name)} <em class="${cls(leader.data.pct)}">${sign(leader.data.pct)}${marketNumber(leader.data.pct)}%</em></span><span class="market-summary-time">${syncLabel}</span>`;
 
   const hiddenCount = Math.max(0, markets.length - collapsedCount);
   const actions = document.getElementById('market-overview-actions');
@@ -2599,17 +2609,44 @@ marketGrid.addEventListener('keydown', event => {
   });
 });
 
+function hydrateCachedMarkets() {
+  if (lastMarketRows.length) return;
+  try {
+    const parsed = JSON.parse(localStorage.getItem(MARKET_SNAPSHOT_STORAGE_KEY) || 'null');
+    const savedAt = Number(parsed?.savedAt) || 0;
+    if (!Array.isArray(parsed?.data) || !parsed.data.length) return;
+    if (savedAt && Date.now() - savedAt > 24 * 60 * 60 * 1000) return;
+    renderMarkets(parsed.data, Boolean(parsed.partial), { cached:true, fetchedAt:savedAt });
+  } catch (_) {}
+}
+
 async function fetchMarkets() {
   if (marketRequestPending) return;
   marketRequestPending = true;
+  const prefetched = window.__initialMarketsPromise;
+  window.__initialMarketsPromise = null;
   try {
-    const response = await fetch('/api/markets');
-    if (!response.ok) throw new Error('market request failed');
-    const payload = await response.json();
-    renderMarkets(payload.data, payload.partial);
+    let payload = prefetched ? await prefetched : null;
+    if (!payload) {
+      const response = await fetch('/api/markets');
+      if (!response.ok) throw new Error('market request failed');
+      payload = await response.json();
+    }
+    const fetchedAt = Number(payload.fetchedAt) || Date.now();
+    renderMarkets(payload.data, payload.partial, { cached:false, fetchedAt });
+    lastMarketFetchedAt = Date.now();
+    try {
+      localStorage.setItem(MARKET_SNAPSHOT_STORAGE_KEY, JSON.stringify({
+        data:payload.data,
+        partial:Boolean(payload.partial),
+        savedAt:fetchedAt,
+      }));
+    } catch (_) {}
   } catch (error) {
     console.error('fetchMarkets error:', error);
-    document.getElementById('market-summary').textContent = '全球行情暂时不可用，稍后将自动重试';
+    document.getElementById('market-summary').textContent = lastMarketRows.length
+      ? '全球行情同步失败，当前展示最近一次快照'
+      : '全球行情暂时不可用，稍后将自动重试';
     const grid = document.getElementById('market-grid');
     if (!grid.querySelector('.market-card:not(.market-card-loading)')) {
       grid.innerHTML = '<div class="market-card market-card-loading">等待行情恢复</div>';
@@ -10325,12 +10362,19 @@ async function initializeApplication() {
   initializeSidebarNavigation();
   // 先显示目标页面，避免首次打开等待账号初始化时出现空白页；权限校验完成后再统一校正页面。
   switchAppPage(activeAppPage, { historyMode:'none', scroll:false });
-  // 全球市场不依赖账号配置，先行加载，避免被账号初始化和重试拖慢首屏。
-  if (activeAppPage === 'market') fetchMarkets();
+  applyListColorPreference();
+  // 全球市场不依赖账号配置，先用本地快照秒开渲染并消费首包预取请求，避免被账号初始化拖慢首屏。
+  if (activeAppPage === 'market') {
+    hydrateCachedMarkets();
+    fetchMarkets();
+  }
   await bootstrapAccount();
   window.Inbox?.refresh();
   loadSiteRecommendations();
   reloadRuntimeConfigFromStorage();
+  if (lastMarketRows.length) {
+    try { renderMarkets(lastMarketRows, lastMarketPartial, { cached:lastMarketCached, fetchedAt:lastMarketSnapshotTime }); } catch (_) {}
+  }
   applyListColorPreference();
   applyThemePreference();
   applyPaperTradingPreference();
@@ -10345,7 +10389,9 @@ async function initializeApplication() {
   document.getElementById('refresh-interval').value = String(refreshIntervalMs);
   startAutoRefresh();
   startMarketRefresh();
-  refreshAll();
+  if (!lastMarketFetchedAt || Date.now() - lastMarketFetchedAt >= 2000) fetchMarkets();
+  fetchQuotes();
+  fetchAnomalyQuotes();
   startAccountConfigSync();
   if (currentUser && accountNeedsConfigDecision) document.getElementById('config-link-mask').classList.add('open');
 }

@@ -103,6 +103,7 @@ const {
   sinaBoardStocks,
   sinaFlowRanking,
 } = require('./board-fallback');
+const { createStaticFileServer } = require('./static-assets');
 
 const PORT = 3000;
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -142,7 +143,11 @@ const GLOBAL_SINA_INDEXES = [
   ['b_KOSPI', 'KOSPI'], ['b_NKY', 'N225'],
   ['b_DAX', 'GDAXI'], ['b_UKX', 'FTSE'],
 ];
-const GLOBAL_MARKET_CACHE_MS = 10 * 1000;
+const GLOBAL_MARKET_CACHE_MS = 5 * 1000;
+const GLOBAL_MARKET_STALE_MS = 2 * 60 * 1000;
+const GLOBAL_MARKET_PRIMARY_TIMEOUT_MS = 3500;
+const GLOBAL_MARKET_SECONDARY_TIMEOUT_MS = 2500;
+const GLOBAL_MARKET_SECONDARY_GRACE_MS = 600;
 const globalMarketCache = new Map();
 let globalMarketSnapshot = null;
 let globalMarketRefreshPromise = null;
@@ -167,6 +172,7 @@ const CAPITAL_FLOW_INTRADAY_CACHE_MS = 10 * 1000;
 const CAPITAL_FLOW_HISTORY_CACHE_MS = 15 * 60 * 1000;
 const MARKET_OVERVIEW_CACHE_MS = 15 * 1000;
 const MARKET_OVERVIEW_CURVES_CACHE_MS = 30 * 1000;
+const MARKET_OVERVIEW_STALE_MS = 2 * 60 * 1000;
 const LIMIT_POOL_CACHE_MS = 30 * 1000;
 const MARKET_RECAP_CACHE_MS = 60 * 1000;
 const SMART_MONEY_LHB_CACHE_MS = 5 * 60 * 1000;
@@ -317,13 +323,10 @@ const MAINLAND_MARKET_INDEXES = {
   '899050':{ name:'北证50', secid:'0.899050' },
 };
 
-function serveFile(res, filePath) {
-  fs.readFile(filePath, (err, data) => {
-    if (err) { res.writeHead(404); res.end('Not Found'); return; }
-    const ext = path.extname(filePath);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-    res.end(data);
-  });
+const staticFileServer = createStaticFileServer({ mimeTypes: MIME });
+
+function serveFile(res, filePath, req = null) {
+  staticFileServer.serve(res, filePath, req);
 }
 
 function staticReferenceDocument() {
@@ -448,9 +451,15 @@ function requestBuffer(url, headers, { timeoutMs = 8000, maxBytes = 4 * 1024 * 1
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     let settled = false;
+    let req = null;
+    const deadlineTimer = setTimeout(() => {
+      if (req) req.destroy();
+      fail(new Error('Upstream timeout'));
+    }, timeoutMs);
     const fail = (error) => {
       if (!settled) {
         settled = true;
+        clearTimeout(deadlineTimer);
         upstreamMonitor.recordFailure(url, Date.now() - startedAt, error);
       }
       reject(error);
@@ -458,11 +467,12 @@ function requestBuffer(url, headers, { timeoutMs = 8000, maxBytes = 4 * 1024 * 1
     const succeed = (buffer) => {
       if (!settled) {
         settled = true;
+        clearTimeout(deadlineTimer);
         upstreamMonitor.recordSuccess(url, Date.now() - startedAt);
       }
       resolve(buffer);
     };
-    const req = https.get(url, { headers, timeout:timeoutMs }, (r) => {
+    req = https.get(url, { headers, timeout:timeoutMs }, (r) => {
       if (r.statusCode < 200 || r.statusCode >= 300) {
         r.resume();
         fail(new Error(`Upstream HTTP ${r.statusCode}`));
@@ -2362,13 +2372,15 @@ async function loadMainlandMarketBreadth(force = false) {
   );
 }
 
-async function fetchMainlandMarketOverview(code, force = false, aggregate = true, includeCurves = true) {
+async function fetchMainlandMarketOverview(code, force = false, aggregate = true, includeCurves = true, includeDetails = true) {
   // 上证“大盘全景”统一覆盖沪市、深市、创业板、科创板和北交所 A 股。
   if (code === '000001' && aggregate) {
     // 上海综合指数覆盖沪市；深证综指覆盖深市主板和创业板。
     // 不要使用深证成指（399001）：它只有成分股，f113/f114 会漏掉大部分深市股票。
     const [parts, pools, marketBreadth] = await Promise.all([
-      Promise.all(MAINLAND_MARKET_BREADTH_CODES.map(item => fetchMainlandMarketOverview(item, force, false, false))),
+      Promise.all(MAINLAND_MARKET_BREADTH_CODES.map((item, index) =>
+        fetchMainlandMarketOverview(item, force, false, false, index === 0)
+      )),
       loadLimitPools(force).catch(() => null),
       loadMainlandMarketBreadth(force).catch(error => {
         console.error(`Mainland market breadth error (${error.message})`);
@@ -2417,13 +2429,15 @@ async function fetchMainlandMarketOverview(code, force = false, aggregate = true
     { key:'sh', name:'沪市', secid:'1.000001' },
     { key:'sz', name:'深市', secid:'0.399001' },
   ];
-  const [flowResult, boardResult] = await Promise.allSettled([
-    Promise.all(flowMarkets.map(async market => ({
-      ...market,
-      flow:latestMarketFlowPoint((await loadCapitalFlowIntraday(market.secid, force)).data),
-    }))),
-    loadBoardList('industry', force),
-  ]);
+  const [flowResult, boardResult] = includeDetails
+    ? await Promise.allSettled([
+      Promise.all(flowMarkets.map(async market => ({
+        ...market,
+        flow:latestMarketFlowPoint((await loadCapitalFlowIntraday(market.secid, force)).data),
+      }))),
+      loadBoardList('industry', force),
+    ])
+    : [{ status:'fulfilled', value:[] }, { status:'fulfilled', value:{ data:[] } }];
   const flows = flowResult.status === 'fulfilled' ? flowResult.value : [];
   const combinedFlow = flows.reduce((total, market) => {
     const flow = market.flow || {};
@@ -2478,10 +2492,14 @@ async function proxyMainlandMarketOverview(urlObj, res) {
   if (!MAINLAND_MARKET_INDEXES[code]) {
     sendJson(res, 400, { error:'仅支持沪深主要指数的市场总览' }); return;
   }
+  const force = urlObj.searchParams.get('refresh') === '1';
   try {
-    const payload = await loadCachedFundValue(marketOverviewCache, code, MARKET_OVERVIEW_CACHE_MS,
-      () => fetchMainlandMarketOverview(code, urlObj.searchParams.get('refresh') === '1', true, false),
-      urlObj.searchParams.get('refresh') === '1');
+    const payload = await loadCachedFundValue(
+      marketOverviewCache, code, MARKET_OVERVIEW_CACHE_MS,
+      () => fetchMainlandMarketOverview(code, force, true, false),
+      force,
+      { staleWhileRevalidateMs: MARKET_OVERVIEW_STALE_MS }
+    );
     while (marketOverviewCache.size > 10) marketOverviewCache.delete(marketOverviewCache.keys().next().value);
     sendJson(res, 200, payload);
   } catch (error) {
@@ -2497,12 +2515,16 @@ async function proxyMarketOverviewCurves(urlObj, res) {
   }
   const force = urlObj.searchParams.get('refresh') === '1';
   try {
-    const payload = await loadCachedFundValue(marketOverviewCurvesCache, code, MARKET_OVERVIEW_CURVES_CACHE_MS,
+    const payload = await loadCachedFundValue(
+      marketOverviewCurvesCache, code, MARKET_OVERVIEW_CURVES_CACHE_MS,
       async () => {
         if (code === '000001') return loadMarketOverviewCurves(force);
         const definition = MAINLAND_MARKET_INDEXES[code];
         return loadMarketOverviewCurves(force, [definition.secid], [definition.secid]);
-      }, force);
+      },
+      force,
+      { staleWhileRevalidateMs: MARKET_OVERVIEW_STALE_MS }
+    );
     sendJson(res, 200, { ...payload, fetchedAt:Date.now() });
   } catch (error) {
     console.error(`Market overview curves error (${code}):`, error.message);
@@ -2768,46 +2790,104 @@ function parseSinaIndexes(buffer) {
   }).filter(Boolean);
 }
 
-async function loadGlobalMarkets() {
-  if (globalMarketSnapshot && Date.now() - globalMarketSnapshot.fetchedAt < GLOBAL_MARKET_CACHE_MS) {
-    return globalMarketSnapshot;
+function composeGlobalMarketSnapshot(tencentData, sinaData) {
+  const freshData = new Map(tencentData.map(item => [item.code, item]));
+  for (const item of sinaData) {
+    const tencent = freshData.get(item.code);
+    // Sina supplies the session range. Use Tencent if Sina missed a session.
+    if (!tencent || item.updated.slice(0, 10) >= tencent.updated.slice(0, 10)) freshData.set(item.code, item);
   }
+  if (!freshData.size) throw new Error('Global market data unavailable');
+  freshData.forEach((item, code) => globalMarketCache.set(code, item));
+  const codeOrder = [...new Set([...GLOBAL_TENCENT_INDEXES, ...GLOBAL_SINA_INDEXES].map(([, code]) => code))];
+  const data = codeOrder.map(code => globalMarketCache.get(code)).filter(Boolean);
+  globalMarketSnapshot = {
+    data,
+    fetchedAt: Date.now(),
+    partial: freshData.size < codeOrder.length,
+  };
+  return globalMarketSnapshot;
+}
+
+function refreshGlobalMarkets() {
   if (globalMarketRefreshPromise) return globalMarketRefreshPromise;
 
-  globalMarketRefreshPromise = (async () => {
+  const task = (async () => {
     const tencentSymbols = GLOBAL_TENCENT_INDEXES.map(([symbol]) => symbol).join(',');
     const sinaSymbols = GLOBAL_SINA_INDEXES.map(([symbol]) => symbol).join(',');
-    const requests = await Promise.allSettled([
-      requestBuffer(`https://qt.gtimg.cn/q=${tencentSymbols}`, UPSTREAM_HEADERS),
-      requestBuffer(`https://hq.sinajs.cn/list=${sinaSymbols}`, {
-        ...UPSTREAM_HEADERS,
-        Referer: 'https://finance.sina.com.cn',
-      }),
-    ]);
-    const tencentData = requests[0].status === 'fulfilled' ? parseTencentIndexes(requests[0].value) : [];
-    const sinaData = requests[1].status === 'fulfilled' ? parseSinaIndexes(requests[1].value) : [];
-    const freshData = new Map(tencentData.map(item => [item.code, item]));
-    for (const item of sinaData) {
-      const tencent = freshData.get(item.code);
-      // Sina supplies the session range. Use Tencent if Sina missed a session.
-      if (!tencent || item.updated.slice(0, 10) >= tencent.updated.slice(0, 10)) freshData.set(item.code, item);
+    let sinaSettled = false;
+    let sinaResult = null;
+    const tencentOutcome = requestBuffer(
+      `https://qt.gtimg.cn/q=${tencentSymbols}`,
+      UPSTREAM_HEADERS,
+      { timeoutMs: GLOBAL_MARKET_PRIMARY_TIMEOUT_MS }
+    ).then(
+      value => ({ status: 'fulfilled', value }),
+      reason => ({ status: 'rejected', reason })
+    );
+    const sinaOutcome = requestBuffer(
+      `https://hq.sinajs.cn/list=${sinaSymbols}`,
+      { ...UPSTREAM_HEADERS, Referer: 'https://finance.sina.com.cn' },
+      { timeoutMs: GLOBAL_MARKET_SECONDARY_TIMEOUT_MS }
+    ).then(
+      value => { sinaSettled = true; sinaResult = { status: 'fulfilled', value }; return sinaResult; },
+      reason => { sinaSettled = true; sinaResult = { status: 'rejected', reason }; return sinaResult; }
+    );
+
+    const tencentRes = await tencentOutcome;
+    const tencentData = tencentRes.status === 'fulfilled' ? parseTencentIndexes(tencentRes.value) : [];
+
+    if (!sinaSettled) {
+      if (tencentData.length && typeof setTimeout === 'function') {
+        let timer = null;
+        await Promise.race([
+          sinaOutcome,
+          new Promise(resolve => {
+            timer = setTimeout(resolve, GLOBAL_MARKET_SECONDARY_GRACE_MS);
+          }),
+        ]);
+        if (timer && typeof clearTimeout === 'function') clearTimeout(timer);
+      } else {
+        await sinaOutcome;
+      }
     }
-    freshData.forEach((item, code) => globalMarketCache.set(code, item));
-    const codeOrder = [...new Set([...GLOBAL_TENCENT_INDEXES, ...GLOBAL_SINA_INDEXES].map(([, code]) => code))];
-    const data = codeOrder.map(code => globalMarketCache.get(code)).filter(Boolean);
-    if (!data.length) throw new Error('Global market data unavailable');
-    globalMarketSnapshot = {
-      data,
-      fetchedAt: Date.now(),
-      partial: freshData.size < codeOrder.length,
-    };
-    return globalMarketSnapshot;
+
+    if (!sinaSettled) {
+      sinaOutcome.then(lateRes => {
+        const lateSinaData = lateRes.status === 'fulfilled' ? parseSinaIndexes(lateRes.value) : [];
+        if (lateSinaData.length) composeGlobalMarketSnapshot(tencentData, lateSinaData);
+      }).catch(() => {});
+      return composeGlobalMarketSnapshot(tencentData, []);
+    }
+
+    const sinaData = sinaResult?.status === 'fulfilled' ? parseSinaIndexes(sinaResult.value) : [];
+    return composeGlobalMarketSnapshot(tencentData, sinaData);
   })();
 
+  const tracked = task.finally(() => {
+    if (globalMarketRefreshPromise === tracked) globalMarketRefreshPromise = null;
+  });
+  globalMarketRefreshPromise = tracked;
+  return tracked;
+}
+
+async function loadGlobalMarkets({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && globalMarketSnapshot) {
+    const age = now - globalMarketSnapshot.fetchedAt;
+    if (age < GLOBAL_MARKET_CACHE_MS) return globalMarketSnapshot;
+    if (age < GLOBAL_MARKET_STALE_MS) {
+      refreshGlobalMarkets().catch(() => {});
+      return globalMarketSnapshot;
+    }
+  }
   try {
-    return await globalMarketRefreshPromise;
-  } finally {
-    globalMarketRefreshPromise = null;
+    return await refreshGlobalMarkets();
+  } catch (error) {
+    if (globalMarketSnapshot) {
+      return { ...globalMarketSnapshot, partial: true, stale: true };
+    }
+    throw error;
   }
 }
 
@@ -3154,11 +3234,15 @@ function allowStockInformationRequest(req, res) {
   return false;
 }
 
-async function loadCachedFundValue(cache, key, maxAgeMs, loader, force = false) {
+async function loadCachedFundValue(cache, key, maxAgeMs, loader, force = false, { staleWhileRevalidateMs = 0 } = {}) {
   const now = Date.now();
   const existing = cache.get(key);
   if (!force && existing?.value && now - existing.fetchedAt < maxAgeMs) return existing.value;
-  if (existing?.promise) return existing.promise;
+  const canServeStale = !force && existing?.value && staleWhileRevalidateMs > 0
+    && now - existing.fetchedAt < maxAgeMs + staleWhileRevalidateMs;
+  if (existing?.promise) {
+    return canServeStale ? existing.value : existing.promise;
+  }
   const promise = Promise.resolve().then(loader).then(value => {
     cache.set(key, { value, fetchedAt:Date.now(), promise:null });
     return value;
@@ -3172,6 +3256,10 @@ async function loadCachedFundValue(cache, key, maxAgeMs, loader, force = false) 
     throw error;
   });
   cache.set(key, { value:existing?.value || null, fetchedAt:existing?.fetchedAt || 0, promise });
+  if (canServeStale) {
+    promise.catch(() => {});
+    return existing.value;
+  }
   return promise;
 }
 
@@ -3797,11 +3885,12 @@ const server = http.createServer(async (req, res) => {
   let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
   filePath = path.normalize(filePath);
   if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); res.end('Forbidden'); return; }
-  serveFile(res, filePath);
+  serveFile(res, filePath, req);
 });
 
 server.listen(PORT, () => {
   console.log(`Stock monitor running at http://localhost:${PORT}`);
+  loadGlobalMarkets().catch(() => {});
   accountService.start().catch(error => console.error('Account service start failed:', error.message));
   wechatService.start().catch(error => console.error('WeChat service start failed:', error.message));
 });

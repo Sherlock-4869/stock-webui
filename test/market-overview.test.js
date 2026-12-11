@@ -55,7 +55,10 @@ test('market overview exposes minute turnover and main-flow curve sources', () =
   assert.match(source, /fetchMarketTurnover/);
   assert.match(source, /fields2:'f51,f52,f53,f54,f55,f56,f57'/);
   assert.match(source, /curves:\{ turnover, mainNet \}/);
+  assert.match(source, /staleWhileRevalidateMs:\s*MARKET_OVERVIEW_STALE_MS/);
   const html = fs.readFileSync(require.resolve('../public/index.html'), 'utf-8');
   assert.match(html, /market-overview-curves/);
   assert.match(html, /marketCurveSvg/);
+  assert.match(html, /__initialMarketsPromise/);
+  assert.match(html, /hydrateCachedMarkets/);
 });
