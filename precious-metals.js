@@ -25,6 +25,18 @@ const PRECIOUS_METAL_MACRO = [
 ];
 
 const INSTRUMENT_BY_ID = new Map(PRECIOUS_METAL_INSTRUMENTS.map(item => [item.id, item]));
+const MACRO_BY_ID = new Map(PRECIOUS_METAL_MACRO.map(item => [item.id, item]));
+
+// Eastmoney batch quote coverage for domestic metals and the dollar index.
+const EASTMONEY_PRECIOUS_METAL_SYMBOLS = {
+  '113.aum':'AU0',
+  '113.agm':'AG0',
+  '118.AU9999':'AU9999',
+  '118.AUTD':'AUTD',
+  '118.AGTD':'AGTD',
+  '100.UDI':'DXY',
+};
+const EASTMONEY_PRECIOUS_METAL_SECIDS = Object.keys(EASTMONEY_PRECIOUS_METAL_SYMBOLS);
 
 function finiteNumber(value) {
   if (value === '' || value == null) return null;
@@ -134,6 +146,74 @@ function parseTencentPreciousMetalQuotes(text) {
   return parsePreciousMetalQuotes(rows.join('\n'));
 }
 
+function parseTencentUsdCnyQuote(text) {
+  const match = String(text || '').match(/(?:var\s+)?v_whUSDCNY="([^"]*)"/);
+  const definition = MACRO_BY_ID.get('USDCNY');
+  if (!match || !definition) return null;
+  // market, name, code, last, ?, yyyymmddhhmmss, prevClose, open, high, low, bid, ask, change, pct, ...
+  const fields = match[1].split('~');
+  const price = positiveNumber(fields[3]);
+  const prevClose = positiveNumber(fields[6]);
+  if (price == null || prevClose == null) return null;
+  const stamp = String(fields[5] || '').trim();
+  const stampDate = /^\d{14}$/.test(stamp) ? `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}` : '';
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(fields[21] || '')) ? String(fields[21]) : stampDate;
+  const time = /^\d{14}$/.test(stamp) ? `${stamp.slice(8, 10)}:${stamp.slice(10, 12)}:${stamp.slice(12, 14)}` : '';
+  const { symbol, kind, ...publicDefinition } = definition;
+  return {
+    ...publicDefinition,
+    ...withChange({
+      price, prevClose, open:positiveNumber(fields[7]), high:positiveNumber(fields[8]), low:positiveNumber(fields[9]),
+      time, date,
+    }),
+  };
+}
+
+function epochToShanghaiDateTime(value) {
+  const seconds = finiteNumber(value);
+  if (seconds == null || seconds <= 0) return { date:'', time:'' };
+  const shifted = new Date(seconds * 1000 + 8 * 60 * 60 * 1000).toISOString();
+  return { date:shifted.slice(0, 10), time:shifted.slice(11, 19) };
+}
+
+function parseEastmoneyPreciousMetalQuotes(payload) {
+  const rows = Array.isArray(payload?.data?.diff) ? payload.data.diff : [];
+  const quotes = [];
+  const macro = [];
+  rows.forEach(row => {
+    const id = EASTMONEY_PRECIOUS_METAL_SYMBOLS[`${row?.f13}.${row?.f12}`];
+    if (!id) return;
+    const price = positiveNumber(row.f2);
+    const prevClose = positiveNumber(row.f18);
+    if (price == null || prevClose == null) return;
+    const { date, time } = epochToShanghaiDateTime(row.f124);
+    const instrument = INSTRUMENT_BY_ID.get(id);
+    const definition = instrument || MACRO_BY_ID.get(id);
+    if (!definition) return;
+    const { symbol, kind, ...publicDefinition } = definition;
+    if (instrument) {
+      quotes.push({
+        ...publicDefinition,
+        hasHistory:Boolean(definition.history),
+        ...withChange({
+          price, prevClose, open:positiveNumber(row.f17), high:positiveNumber(row.f15), low:positiveNumber(row.f16),
+          bid:null, ask:null, volume:finiteNumber(row.f5), openInterest:null,
+          time, date, prevLabel:definition.kind === 'sge' ? '昨收' : '昨结算',
+        }),
+      });
+    } else {
+      macro.push({
+        ...publicDefinition,
+        ...withChange({
+          price, prevClose, open:positiveNumber(row.f17), high:positiveNumber(row.f15), low:positiveNumber(row.f16),
+          time, date,
+        }),
+      });
+    }
+  });
+  return { quotes, macro };
+}
+
 function spread(value, reference) {
   if (value == null || reference == null || !reference) return { value:null, pct:null };
   return { value:value - reference, pct:(value - reference) / reference * 100 };
@@ -229,16 +309,19 @@ function preciousMetalHistoryRequest(id, range) {
 }
 
 module.exports = {
+  EASTMONEY_PRECIOUS_METAL_SECIDS,
   PRECIOUS_METAL_HISTORY_RANGES,
   PRECIOUS_METAL_INSTRUMENTS,
   PRECIOUS_METAL_MACRO,
   TROY_OUNCE_GRAMS,
   computePreciousMetalAnalytics,
   extractSinaRows,
+  parseEastmoneyPreciousMetalQuotes,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
   parseTencentPreciousMetalQuotes,
+  parseTencentUsdCnyQuote,
   parseSinaJsonp,
   preciousMetalHistoryRequest,
 };

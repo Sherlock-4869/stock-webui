@@ -46,10 +46,13 @@ const {
 } = require('./derivatives-market');
 const {
   computePreciousMetalAnalytics,
+  EASTMONEY_PRECIOUS_METAL_SECIDS,
+  parseEastmoneyPreciousMetalQuotes,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
   parseTencentPreciousMetalQuotes,
+  parseTencentUsdCnyQuote,
   PRECIOUS_METAL_INSTRUMENTS,
   PRECIOUS_METAL_MACRO,
   preciousMetalHistoryRequest,
@@ -2652,6 +2655,42 @@ async function loadDerivativesNews(force = false) {
   }, force);
 }
 
+async function loadPreciousMetalFallbackQuotes() {
+  const tencentSymbols = [
+    ...PRECIOUS_METAL_INSTRUMENTS.filter(item => item.kind === 'global').map(item => item.symbol),
+    'whUSDCNY',
+  ].join(',');
+  const eastmoneyUrl = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${EASTMONEY_PRECIOUS_METAL_SECIDS.join(',')}&fields=f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18,f124`;
+  const [tencentResult, eastmoneyResult] = await Promise.allSettled([
+    requestBuffer(`https://qt.gtimg.cn/q=${tencentSymbols}`, UPSTREAM_HEADERS, { timeoutMs:8000, maxBytes:2 * 1024 * 1024 })
+      .then(buffer => {
+        const text = gbkDecode(buffer);
+        const globalQuotes = parseTencentPreciousMetalQuotes(text);
+        const usdCny = parseTencentUsdCnyQuote(text);
+        return { quotes:globalQuotes.quotes, macro:[...globalQuotes.macro, ...(usdCny ? [usdCny] : [])] };
+      }),
+    requestBuffer(eastmoneyUrl, { ...UPSTREAM_HEADERS, Referer:'https://quote.eastmoney.com/' }, { timeoutMs:8000, maxBytes:1024 * 1024 })
+      .then(buffer => parseEastmoneyPreciousMetalQuotes(JSON.parse(buffer.toString('utf-8')))),
+  ]);
+  const settled = (result, label) => {
+    if (result.status === 'fulfilled') return result.value;
+    console.error(`Precious metal fallback error (${label}):`, result.reason?.message);
+    return { quotes:[], macro:[] };
+  };
+  const tencent = settled(tencentResult, 'Tencent');
+  const eastmoney = settled(eastmoneyResult, 'Eastmoney');
+  const usedSources = [];
+  if (tencent.quotes.length || tencent.macro.length) usedSources.push('腾讯财经');
+  if (eastmoney.quotes.length || eastmoney.macro.length) usedSources.push('东方财富');
+  const quotesById = new Map([...tencent.quotes, ...eastmoney.quotes].map(item => [item.id, item]));
+  const macroById = new Map([...tencent.macro, ...eastmoney.macro].map(item => [item.id, item]));
+  return {
+    quotes:PRECIOUS_METAL_INSTRUMENTS.map(item => quotesById.get(item.id)).filter(Boolean),
+    macro:PRECIOUS_METAL_MACRO.map(item => macroById.get(item.id)).filter(Boolean),
+    source:usedSources.length ? `${usedSources.join(' / ')}（兜底）` : '',
+  };
+}
+
 async function loadPreciousMetalQuotes(force = false) {
   return loadCachedFundValue(preciousMetalQuoteCache, 'overview', PRECIOUS_METAL_QUOTE_CACHE_MS, async () => {
     const symbols = [...PRECIOUS_METAL_INSTRUMENTS, ...PRECIOUS_METAL_MACRO].map(item => item.symbol).join(',');
@@ -2661,14 +2700,9 @@ async function loadPreciousMetalQuotes(force = false) {
       parsed = parsePreciousMetalQuotes(await requestSinaText(`https://hq.sinajs.cn/list=${symbols}`));
       if (!parsed.quotes.length) throw new Error('Sina precious metal payload is empty');
     } catch (error) {
-      console.error('Sina precious metal quote error, using Tencent fallback:', error.message);
-      const fallbackBuffer = await requestBuffer(
-        `https://qt.gtimg.cn/q=${PRECIOUS_METAL_INSTRUMENTS.filter(item => item.kind === 'global').map(item => item.symbol).join(',')}`,
-        UPSTREAM_HEADERS,
-        { timeoutMs:8000 },
-      );
-      parsed = parseTencentPreciousMetalQuotes(gbkDecode(fallbackBuffer));
-      source = '腾讯财经（国际品种兜底）';
+      console.error('Sina precious metal quote error, using fallback sources:', error.message);
+      parsed = await loadPreciousMetalFallbackQuotes();
+      source = parsed.source;
     }
     const quotes = parsed.quotes;
     const macro = parsed.macro;

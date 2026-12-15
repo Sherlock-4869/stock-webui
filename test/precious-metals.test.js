@@ -6,10 +6,12 @@ const {
   PRECIOUS_METAL_INSTRUMENTS,
   TROY_OUNCE_GRAMS,
   computePreciousMetalAnalytics,
+  parseEastmoneyPreciousMetalQuotes,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
   parseTencentPreciousMetalQuotes,
+  parseTencentUsdCnyQuote,
   preciousMetalHistoryRequest,
 } = require('../precious-metals');
 
@@ -62,6 +64,55 @@ test('parses Tencent international precious-metal fallback quotes', () => {
   assert.equal(quotes[0].price, 3760.21);
   assert.equal(quotes[0].prevClose, 3832.58);
   assert.deepEqual(macro, []);
+});
+
+test('parses Eastmoney fallback quotes for SHFE, SGE and the dollar index', () => {
+  const payload = {
+    rc:0,
+    data:{ diff:[
+      { f2:793, f5:202216, f12:'aum', f13:113, f15:801.5, f16:788.92, f17:801.34, f18:799.68, f124:1797300900 },
+      { f2:9888, f5:794877, f12:'agm', f13:113, f15:10264, f16:9815, f17:10250, f18:10227, f124:1797300900 },
+      { f2:793.54, f5:186992, f12:'AU9999', f13:118, f15:801, f16:788, f17:794.31, f18:797.51, f124:1797301686 },
+      { f2:793.15, f5:12520, f12:'AUTD', f13:118, f15:800, f16:787, f17:794.43, f18:796.53, f124:1797301686 },
+      { f2:9942, f5:166394, f12:'AGTD', f13:118, f15:10240, f16:9806, f17:10130, f18:10182, f124:1797301687 },
+      { f2:105.95, f5:0, f12:'UDI', f13:100, f15:105.98, f16:105.89, f17:105.91, f18:105.92, f124:1797301682 },
+      { f2:11, f12:'600000', f13:1, f18:10, f124:1797300000 },
+    ] },
+  };
+  const { quotes, macro } = parseEastmoneyPreciousMetalQuotes(payload);
+  const byId = Object.fromEntries(quotes.map(item => [item.id, item]));
+  assert.deepEqual(quotes.map(item => item.id), ['AU0', 'AG0', 'AU9999', 'AUTD', 'AGTD']);
+  assert.equal(byId.AU0.price, 793);
+  assert.equal(byId.AU0.prevClose, 799.68);
+  assert.equal(byId.AU0.volume, 202216);
+  assert.equal(byId.AU0.prevLabel, '昨结算');
+  assert.equal(byId.AU0.hasHistory, true);
+  assert.equal(byId.AU0.date, '2026-12-15');
+  assert.equal(byId.AU0.time, '10:15:00');
+  assert.ok(Math.abs(byId.AU0.pct - (793 - 799.68) / 799.68 * 100) < 1e-9);
+  assert.equal(byId.AG0.price, 9888);
+  assert.equal(byId.AG0.digits, 0);
+  assert.equal(byId.AU9999.prevLabel, '昨收');
+  assert.equal(byId.AU9999.hasHistory, false);
+  assert.equal(byId.AU9999.volume, 186992);
+  assert.equal(macro.length, 1);
+  assert.equal(macro[0].id, 'DXY');
+  assert.equal(macro[0].price, 105.95);
+  assert.equal(macro[0].prevClose, 105.92);
+  assert.equal(macro[0].time, '10:28:02');
+});
+
+test('parses Tencent onshore yuan fallback quote', () => {
+  const usd = parseTencentUsdCnyQuote('v_whUSDCNY="310~美元人民币~USDCNY~6.6932~0~20261215102656~6.6942~6.6908~6.6953~6.6886~6.6932~6.6933~-0.0010~-0.01~0.30~0.45~0.41~-0.22~-4.20~7.0472~6.6449~2026-12-15";');
+  assert.equal(usd.id, 'USDCNY');
+  assert.equal(usd.price, 6.6932);
+  assert.equal(usd.prevClose, 6.6942);
+  assert.equal(usd.open, 6.6908);
+  assert.equal(usd.high, 6.6953);
+  assert.equal(usd.low, 6.6886);
+  assert.equal(usd.date, '2026-12-15');
+  assert.equal(usd.time, '10:26:56');
+  assert.equal(parseTencentUsdCnyQuote('v_pv_none_match="1";'), null);
 });
 
 test('derives gold/silver ratios and domestic premiums from live quotes', () => {
