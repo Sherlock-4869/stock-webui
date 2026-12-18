@@ -48,6 +48,7 @@ const {
   computePreciousMetalAnalytics,
   EASTMONEY_PRECIOUS_METAL_SECIDS,
   parseEastmoneyPreciousMetalQuotes,
+  parseEastmoneyPreciousMetalStockQuote,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
@@ -238,6 +239,9 @@ const derivativesRateLimitBuckets = new Map();
 const preciousMetalQuoteCache = new Map();
 const preciousMetalHistoryCache = new Map();
 const preciousMetalRateLimitBuckets = new Map();
+const SINA_PRECIOUS_METAL_COOLDOWN_MS = 5 * 60 * 1000;
+let sinaPreciousMetalBlockedUntil = 0;
+let lastGoodPreciousMetalQuotes = null;
 const stockAnnouncementCache = new Map();
 const stockFinancialCache = new Map();
 const stockEarningsForecastCache = new Map();
@@ -2655,6 +2659,31 @@ async function loadDerivativesNews(force = false) {
   }, force);
 }
 
+const EASTMONEY_PRECIOUS_METAL_STOCK_FIELDS = 'f43,f44,f45,f46,f47,f57,f58,f60,f86,f124';
+
+async function loadEastmoneyPreciousMetalStockQuotes() {
+  const results = await Promise.allSettled(EASTMONEY_PRECIOUS_METAL_SECIDS.map(secid =>
+    requestBuffer(
+      `https://push2delay.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fltt=2&fields=${EASTMONEY_PRECIOUS_METAL_STOCK_FIELDS}`,
+      { ...UPSTREAM_HEADERS, Referer:'https://quote.eastmoney.com/' },
+      { timeoutMs:8000, maxBytes:64 * 1024 }
+    ).then(buffer => parseEastmoneyPreciousMetalStockQuote(JSON.parse(buffer.toString('utf-8')), secid))
+  ));
+  const quotes = [];
+  const macro = [];
+  results.forEach((result, index) => {
+    if (result.status !== 'fulfilled') {
+      console.error(`Precious metal delay fallback error (${EASTMONEY_PRECIOUS_METAL_SECIDS[index]}):`, result.reason?.message);
+      return;
+    }
+    const quote = result.value;
+    if (!quote) return;
+    if (PRECIOUS_METAL_MACRO.some(item => item.id === quote.id)) macro.push(quote);
+    else quotes.push(quote);
+  });
+  return { quotes, macro };
+}
+
 async function loadPreciousMetalFallbackQuotes() {
   const tencentSymbols = [
     ...PRECIOUS_METAL_INSTRUMENTS.filter(item => item.kind === 'global').map(item => item.symbol),
@@ -2678,7 +2707,15 @@ async function loadPreciousMetalFallbackQuotes() {
     return { quotes:[], macro:[] };
   };
   const tencent = settled(tencentResult, 'Tencent');
-  const eastmoney = settled(eastmoneyResult, 'Eastmoney');
+  let eastmoney = settled(eastmoneyResult, 'Eastmoney');
+  if (eastmoney.quotes.length + eastmoney.macro.length < EASTMONEY_PRECIOUS_METAL_SECIDS.length) {
+    const delayed = await loadEastmoneyPreciousMetalStockQuotes();
+    const existingIds = new Set([...eastmoney.quotes, ...eastmoney.macro].map(item => item.id));
+    eastmoney = {
+      quotes:[...eastmoney.quotes, ...delayed.quotes.filter(item => !existingIds.has(item.id))],
+      macro:[...eastmoney.macro, ...delayed.macro.filter(item => !existingIds.has(item.id))],
+    };
+  }
   const usedSources = [];
   if (tencent.quotes.length || tencent.macro.length) usedSources.push('腾讯财经');
   if (eastmoney.quotes.length || eastmoney.macro.length) usedSources.push('东方财富');
@@ -2691,25 +2728,52 @@ async function loadPreciousMetalFallbackQuotes() {
   };
 }
 
+function mergeLastGoodPreciousMetalQuotes(quotes, macro) {
+  if (!lastGoodPreciousMetalQuotes) return { quotes, macro, usedSnapshot:false };
+  const quotesById = new Map(quotes.map(item => [item.id, item]));
+  const macroById = new Map(macro.map(item => [item.id, item]));
+  let usedSnapshot = false;
+  lastGoodPreciousMetalQuotes.quotes.forEach(item => {
+    if (!quotesById.has(item.id)) { quotesById.set(item.id, item); usedSnapshot = true; }
+  });
+  lastGoodPreciousMetalQuotes.macro.forEach(item => {
+    if (!macroById.has(item.id)) { macroById.set(item.id, item); usedSnapshot = true; }
+  });
+  const mergedQuotes = PRECIOUS_METAL_INSTRUMENTS.map(item => quotesById.get(item.id)).filter(Boolean);
+  const mergedMacro = PRECIOUS_METAL_MACRO.map(item => macroById.get(item.id)).filter(Boolean);
+  lastGoodPreciousMetalQuotes = { quotes:mergedQuotes, macro:mergedMacro };
+  return { quotes:mergedQuotes, macro:mergedMacro, usedSnapshot };
+}
+
 async function loadPreciousMetalQuotes(force = false) {
   return loadCachedFundValue(preciousMetalQuoteCache, 'overview', PRECIOUS_METAL_QUOTE_CACHE_MS, async () => {
     const symbols = [...PRECIOUS_METAL_INSTRUMENTS, ...PRECIOUS_METAL_MACRO].map(item => item.symbol).join(',');
     let parsed;
     let source = '新浪财经';
-    try {
-      parsed = parsePreciousMetalQuotes(await requestSinaText(`https://hq.sinajs.cn/list=${symbols}`));
-      if (!parsed.quotes.length) throw new Error('Sina precious metal payload is empty');
-    } catch (error) {
-      console.error('Sina precious metal quote error, using fallback sources:', error.message);
+    if (Date.now() < sinaPreciousMetalBlockedUntil) {
       parsed = await loadPreciousMetalFallbackQuotes();
       source = parsed.source;
+    } else {
+      try {
+        parsed = parsePreciousMetalQuotes(await requestSinaText(`https://hq.sinajs.cn/list=${symbols}`));
+        if (!parsed.quotes.length) throw new Error('Sina precious metal payload is empty');
+        sinaPreciousMetalBlockedUntil = 0;
+      } catch (error) {
+        console.error('Sina precious metal quote error, using fallback sources:', error.message);
+        sinaPreciousMetalBlockedUntil = Date.now() + SINA_PRECIOUS_METAL_COOLDOWN_MS;
+        parsed = await loadPreciousMetalFallbackQuotes();
+        source = parsed.source;
+      }
     }
-    const quotes = parsed.quotes;
-    const macro = parsed.macro;
-    if (!quotes.length) throw new Error('Precious metal quotes are unavailable');
+    if (!parsed.quotes.length) throw new Error('Precious metal quotes are unavailable');
+    const merged = mergeLastGoodPreciousMetalQuotes(parsed.quotes, parsed.macro);
+    const quotes = merged.quotes;
+    const macro = merged.macro;
+    if (!lastGoodPreciousMetalQuotes) lastGoodPreciousMetalQuotes = { quotes, macro };
     return {
       quotes, macro, analytics:computePreciousMetalAnalytics(quotes, macro),
       fetchedAt:Date.now(), partial:quotes.length < PRECIOUS_METAL_INSTRUMENTS.length || macro.length < PRECIOUS_METAL_MACRO.length,
+      stale:merged.usedSnapshot,
       source,
     };
   }, force);
@@ -3527,6 +3591,8 @@ function clearSystemCaches(target = 'all') {
       derivativesNewsCache.clear();
       preciousMetalQuoteCache.clear();
       preciousMetalHistoryCache.clear();
+      sinaPreciousMetalBlockedUntil = 0;
+      lastGoodPreciousMetalQuotes = null;
     },
     ipos: () => {
       ipoCache = null;

@@ -176,6 +176,34 @@ function epochToShanghaiDateTime(value) {
   return { date:shifted.slice(0, 10), time:shifted.slice(11, 19) };
 }
 
+function eastmoneyQuoteFromValues(id, values) {
+  const price = positiveNumber(values.price);
+  const prevClose = positiveNumber(values.prevClose);
+  if (price == null || prevClose == null) return null;
+  const { date, time } = epochToShanghaiDateTime(values.timestamp);
+  const instrument = INSTRUMENT_BY_ID.get(id);
+  const definition = instrument || MACRO_BY_ID.get(id);
+  if (!definition) return null;
+  const { symbol, kind, ...publicDefinition } = definition;
+  const base = {
+    price, prevClose, open:positiveNumber(values.open), high:positiveNumber(values.high), low:positiveNumber(values.low),
+  };
+  if (instrument) {
+    return {
+      type:'quotes',
+      quote:{
+        ...publicDefinition,
+        hasHistory:Boolean(definition.history),
+        ...withChange({
+          ...base, bid:null, ask:null, volume:finiteNumber(values.volume), openInterest:null,
+          time, date, prevLabel:definition.kind === 'sge' ? '昨收' : '昨结算',
+        }),
+      },
+    };
+  }
+  return { type:'macro', quote:{ ...publicDefinition, ...withChange({ ...base, time, date }) } };
+}
+
 function parseEastmoneyPreciousMetalQuotes(payload) {
   const rows = Array.isArray(payload?.data?.diff) ? payload.data.diff : [];
   const quotes = [];
@@ -183,35 +211,28 @@ function parseEastmoneyPreciousMetalQuotes(payload) {
   rows.forEach(row => {
     const id = EASTMONEY_PRECIOUS_METAL_SYMBOLS[`${row?.f13}.${row?.f12}`];
     if (!id) return;
-    const price = positiveNumber(row.f2);
-    const prevClose = positiveNumber(row.f18);
-    if (price == null || prevClose == null) return;
-    const { date, time } = epochToShanghaiDateTime(row.f124);
-    const instrument = INSTRUMENT_BY_ID.get(id);
-    const definition = instrument || MACRO_BY_ID.get(id);
-    if (!definition) return;
-    const { symbol, kind, ...publicDefinition } = definition;
-    if (instrument) {
-      quotes.push({
-        ...publicDefinition,
-        hasHistory:Boolean(definition.history),
-        ...withChange({
-          price, prevClose, open:positiveNumber(row.f17), high:positiveNumber(row.f15), low:positiveNumber(row.f16),
-          bid:null, ask:null, volume:finiteNumber(row.f5), openInterest:null,
-          time, date, prevLabel:definition.kind === 'sge' ? '昨收' : '昨结算',
-        }),
-      });
-    } else {
-      macro.push({
-        ...publicDefinition,
-        ...withChange({
-          price, prevClose, open:positiveNumber(row.f17), high:positiveNumber(row.f15), low:positiveNumber(row.f16),
-          time, date,
-        }),
-      });
-    }
+    const built = eastmoneyQuoteFromValues(id, {
+      price:row.f2, prevClose:row.f18, open:row.f17, high:row.f15, low:row.f16,
+      volume:row.f5, timestamp:row.f124,
+    });
+    if (!built) return;
+    if (built.type === 'quotes') quotes.push(built.quote);
+    else macro.push(built.quote);
   });
   return { quotes, macro };
+}
+
+// push2delay's stock/get returns one secid at a time with f43/f60/f86 style fields.
+function parseEastmoneyPreciousMetalStockQuote(payload, secid) {
+  const id = EASTMONEY_PRECIOUS_METAL_SYMBOLS[String(secid || '')];
+  const data = payload?.data;
+  if (!id || !data) return null;
+  const timestamp = finiteNumber(data.f86) > 0 ? data.f86 : data.f124;
+  const built = eastmoneyQuoteFromValues(id, {
+    price:data.f43, prevClose:data.f60, open:data.f46, high:data.f44, low:data.f45,
+    volume:data.f47, timestamp,
+  });
+  return built?.quote || null;
 }
 
 function spread(value, reference) {
@@ -317,6 +338,7 @@ module.exports = {
   computePreciousMetalAnalytics,
   extractSinaRows,
   parseEastmoneyPreciousMetalQuotes,
+  parseEastmoneyPreciousMetalStockQuote,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,

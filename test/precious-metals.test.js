@@ -7,6 +7,7 @@ const {
   TROY_OUNCE_GRAMS,
   computePreciousMetalAnalytics,
   parseEastmoneyPreciousMetalQuotes,
+  parseEastmoneyPreciousMetalStockQuote,
   parsePreciousMetalDaily,
   parsePreciousMetalMinute,
   parsePreciousMetalQuotes,
@@ -100,6 +101,39 @@ test('parses Eastmoney fallback quotes for SHFE, SGE and the dollar index', () =
   assert.equal(macro[0].price, 105.95);
   assert.equal(macro[0].prevClose, 105.92);
   assert.equal(macro[0].time, '10:28:02');
+});
+
+test('parses Eastmoney delayed single-symbol fallback quotes', () => {
+  const au0 = parseEastmoneyPreciousMetalStockQuote({
+    rc:0,
+    data:{ f43:795.06, f44:805, f45:792.82, f46:798.52, f47:256259, f57:'aum', f58:'沪金主连', f60:797.5, f86:1797574733, f124:0 },
+  }, '113.aum');
+  assert.equal(au0.id, 'AU0');
+  assert.equal(au0.price, 795.06);
+  assert.equal(au0.prevClose, 797.5);
+  assert.equal(au0.open, 798.52);
+  assert.equal(au0.high, 805);
+  assert.equal(au0.low, 792.82);
+  assert.equal(au0.volume, 256259);
+  assert.equal(au0.date, '2026-12-18');
+  assert.equal(au0.time, '14:18:53');
+  assert.equal(au0.prevLabel, '昨结算');
+
+  const sge = parseEastmoneyPreciousMetalStockQuote({
+    data:{ f43:793.49, f44:802, f45:791.48, f46:798.99, f47:395500, f60:797.47, f86:1797574727 },
+  }, '118.AU9999');
+  assert.equal(sge.id, 'AU9999');
+  assert.equal(sge.prevLabel, '昨收');
+  assert.equal(sge.hasHistory, false);
+
+  const dxy = parseEastmoneyPreciousMetalStockQuote({
+    data:{ f43:105.84, f44:106.13, f45:105.83, f46:106.07, f47:0, f60:106.07, f86:1797574731 },
+  }, '100.UDI');
+  assert.equal(dxy.id, 'DXY');
+  assert.equal(dxy.price, 105.84);
+  assert.equal(parseEastmoneyPreciousMetalStockQuote({ data:{ f43:'-', f60:1 } }, '113.aum'), null);
+  assert.equal(parseEastmoneyPreciousMetalStockQuote({ data:{ f43:1, f60:1 } }, '1.600000'), null);
+  assert.equal(parseEastmoneyPreciousMetalStockQuote(null, '113.aum'), null);
 });
 
 test('parses Tencent onshore yuan fallback quote', () => {
