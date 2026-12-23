@@ -1634,3 +1634,81 @@ test('minimalist obsidian and gallery palettes keep studio ambient gradients and
     assert.match(pageHtml, /#f4f6f9/, `${page} must define gallery light background`);
   }
 });
+
+test('Apple HIG tokens meet 4.5:1 contrast across all 6 skins and honor system accessibility settings', () => {
+  const polishCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'theme-polish.css'), 'utf8');
+  const workbenchScript = fs.readFileSync(path.join(__dirname, '..', 'public', 'workbench.js'), 'utf8');
+
+  assert.match(polishCss, /prefers-reduced-transparency:\s*reduce/, 'must support Reduce Transparency');
+  assert.match(polishCss, /prefers-contrast:\s*more/, 'must support Increase Contrast');
+  assert.match(polishCss, /prefers-reduced-motion:\s*reduce/, 'must support Reduce Motion');
+  assert.match(polishCss, /--ui-segment-track:/, 'must define tactile Apple segmented control tokens');
+  assert.match(polishCss, /--ui-glass-bg:/, 'must define functional-layer Liquid Glass tokens');
+  assert.match(polishCss, /--ui-accent-fill:/, 'must define contrast-safe prominent button fill token');
+  assert.match(polishCss, /--ui-font-sans:\s*-apple-system,\s*BlinkMacSystemFont,\s*"SF Pro Text"/, 'must prioritize Apple system font stack');
+
+  assert.match(html, /id="search-clear"[^>]*aria-label="清空搜索"/, 'icon-only search clear button must have accessible label');
+  assert.match(workbenchScript, /aria-label="删除预警规则"/, 'workbench alert remove button must have accessible label');
+  assert.match(workbenchScript, /aria-label="删除日程事件"/, 'workbench event remove button must have accessible label');
+
+  const parseHex = hex => {
+    const clean = hex.replace('#', '');
+    return [0, 2, 4].map(i => parseInt(clean.slice(i, i + 2), 16));
+  };
+  const luminance = ([r, g, b]) => {
+    const [lr, lg, lb] = [r, g, b].map(c => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+  };
+  const contrastRatio = (fg, bg) => {
+    const l1 = luminance(parseHex(fg));
+    const l2 = luminance(parseHex(bg));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  const extractBlock = selector => {
+    const start = polishCss.indexOf(`${selector} {`);
+    assert.ok(start >= 0, `missing token block ${selector}`);
+    const end = polishCss.indexOf('}', start);
+    const vars = {};
+    for (const m of polishCss.slice(start, end).matchAll(/(--[\w-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
+      vars[m[1]] = m[2];
+    }
+    return vars;
+  };
+
+  const rootVars = extractBlock(':root');
+  const lightBase = { ...rootVars, ...extractBlock('html[data-theme="light"]') };
+  const skinBlocks = {
+    dark: rootVars,
+    light: lightBase,
+    paper: { ...lightBase, ...extractBlock('html[data-theme-skin="paper"]') },
+    ocean: { ...rootVars, ...extractBlock('html[data-theme-skin="ocean"]') },
+    forest: { ...rootVars, ...extractBlock('html[data-theme-skin="forest"]') },
+    violet: { ...rootVars, ...extractBlock('html[data-theme-skin="violet"]') },
+  };
+
+  for (const [skin, v] of Object.entries(skinBlocks)) {
+    const pairs = [
+      ['--ui-text on --ui-surface', v['--ui-text'], v['--ui-surface']],
+      ['--ui-text-secondary on --ui-surface', v['--ui-text-secondary'], v['--ui-surface']],
+      ['--ui-text on --ui-segment-selected', v['--ui-text'], v['--ui-segment-selected']],
+      ['--ui-text-muted on --ui-bg', v['--ui-text-muted'], v['--ui-bg']],
+      ['--ui-text-muted on --ui-surface', v['--ui-text-muted'], v['--ui-surface']],
+      ['--ui-text-muted on --ui-surface-2', v['--ui-text-muted'], v['--ui-surface-2']],
+      ['--ui-text-muted on --ui-surface-subtle', v['--ui-text-muted'], v['--ui-surface-subtle']],
+      ['--ui-accent-bright on --ui-surface', v['--ui-accent-bright'], v['--ui-surface']],
+      ['#ffffff on --ui-accent-fill', '#ffffff', v['--ui-accent-fill']],
+      ['#ffffff on --ui-up-fill', '#ffffff', v['--ui-up-fill']],
+      ['#ffffff on --ui-down-fill', '#ffffff', v['--ui-down-fill']],
+      ['--ui-up on --ui-surface', v['--ui-up'], v['--ui-surface']],
+      ['--ui-down-bright on --ui-surface', v['--ui-down-bright'], v['--ui-surface']],
+    ];
+    for (const [label, fg, bg] of pairs) {
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `${skin} ${label} (${fg} on ${bg}) contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+    }
+  }
+});

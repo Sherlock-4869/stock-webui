@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>深度学习</title>
 <meta name="application-name" content="深度学习">
 <meta name="theme-color" content="#08090d">
@@ -808,7 +808,7 @@ html[data-theme="light"] .sm-unlock-alert{background:#ffebe9;border-color:#ff818
     <div class="search-wrap">
       <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
       <input id="search-input" type="text" placeholder="搜索 A 股、ETF、港股、美股名称或代码..." autocomplete="off">
-      <button class="search-clear" id="search-clear" onclick="clearSearch()">✕</button>
+      <button class="search-clear" id="search-clear" type="button" aria-label="清空搜索" onclick="clearSearch()">✕</button>
       <div class="dropdown" id="dropdown"></div>
     </div>
     <button class="add-btn" id="add-btn" onclick="confirmAdd()">＋ 加自选</button>
@@ -4927,12 +4927,12 @@ function chartThemeColor(name) {
   const root = typeof document !== 'undefined' ? document.documentElement : null;
   const skin = root?.dataset?.themeSkin || root?.dataset?.theme || 'dark';
   const palettes = {
-    light:  { bg:'#f9fafb', grid:'#e5e7eb', muted:'#6b7280', subtle:'#9ca3af', badge:'#e5e7eb', text:'#111827', cross:'#4b5563aa' },
-    paper:  { bg:'#f6f1e8', grid:'#e5dccf', muted:'#7e6b5b', subtle:'#9d8a78', badge:'#e8e0d2', text:'#29211a', cross:'#524336aa' },
-    ocean:  { bg:'#09121c', grid:'#14263a', muted:'#7898ae', subtle:'#506e84', badge:'#122336', text:'#eaf4fa', cross:'#b5ccdcaa' },
-    forest: { bg:'#0a1511', grid:'#152b23', muted:'#7c9d8d', subtle:'#547566', badge:'#142820', text:'#ebf5f0', cross:'#b7cfc3aa' },
-    violet: { bg:'#100d19', grid:'#221b33', muted:'#9082ac', subtle:'#685b82', badge:'#1e182e', text:'#f3effa', cross:'#cbc0dfaa' },
-    dark:   { bg:'#0d0f13', grid:'#1b1f27', muted:'#788191', subtle:'#586170', badge:'#1a1d24', text:'#f2f4f7', cross:'#b8c0ccaa' },
+    light:  { bg:'#f9fafb', grid:'#e5e7eb', muted:'#596273', subtle:'#6b7280', badge:'#e5e7eb', text:'#111827', cross:'#4b5563aa' },
+    paper:  { bg:'#f6f1e8', grid:'#e5dccf', muted:'#6a5849', subtle:'#7e6b5b', badge:'#e8e0d2', text:'#261e17', cross:'#524336aa' },
+    ocean:  { bg:'#09121c', grid:'#14263a', muted:'#82a1b7', subtle:'#628298', badge:'#122336', text:'#eaf4fa', cross:'#b5ccdcaa' },
+    forest: { bg:'#0a1511', grid:'#152b23', muted:'#84a595', subtle:'#638575', badge:'#142820', text:'#ebf5f0', cross:'#b7cfc3aa' },
+    violet: { bg:'#100d19', grid:'#221b33', muted:'#988ab4', subtle:'#786a94', badge:'#1e182e', text:'#f3effa', cross:'#cbc0dfaa' },
+    dark:   { bg:'#0d0f13', grid:'#1b1f27', muted:'#8a94a6', subtle:'#687284', badge:'#1a1d24', text:'#f5f7fa', cross:'#b8c0ccaa' },
   };
   const colors = palettes[skin] || (root?.dataset?.theme === 'light' ? palettes.light : palettes.dark);
   return colors[name];
